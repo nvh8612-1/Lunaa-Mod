@@ -49,7 +49,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabBar: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var bubbleBtn: Button
-    private lateinit var modBtn: Button
+    private lateinit var floatBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -132,6 +132,33 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(reloadBtn)
         topBar.addView(closeBtn)
 
+        val actionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 8, 0, 0)
+        }
+
+        floatBtn = Button(this).apply {
+            text = "Cửa sổ nổi"
+            textSize = 12f
+            setOnClickListener {
+                toggleFloatServiceWithPermission()
+                hubDrawer.visibility = View.GONE
+            }
+        }
+
+        val copyBtn = Button(this).apply {
+            text = "Chép URL"
+            textSize = 12f
+            setOnClickListener {
+                copyActiveStreamUrl()
+                hubDrawer.visibility = View.GONE
+            }
+        }
+
+        actionBar.addView(floatBtn)
+        actionBar.addView(copyBtn)
+
         val scrollTabs = HorizontalScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -145,12 +172,10 @@ class MainActivity : AppCompatActivity() {
         scrollTabs.addView(tabBar)
 
         hubDrawer.addView(topBar)
+        hubDrawer.addView(actionBar)
         hubDrawer.addView(scrollTabs)
 
-        val density = resources.displayMetrics.density
-        val bubbleSize = (52 * density).toInt()
-        val modSize = (46 * density).toInt()
-
+        val sizePx = (52 * resources.displayMetrics.density).toInt()
         bubbleBtn = Button(this).apply {
             text = "HUB"
             textSize = 10f
@@ -160,7 +185,7 @@ class MainActivity : AppCompatActivity() {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#CC1E293B"))
             }
-            layoutParams = FrameLayout.LayoutParams(bubbleSize, bubbleSize).apply {
+            layoutParams = FrameLayout.LayoutParams(sizePx, sizePx).apply {
                 gravity = Gravity.TOP or Gravity.END
                 topMargin = 72
                 rightMargin = 24
@@ -168,56 +193,14 @@ class MainActivity : AppCompatActivity() {
             attachDraggableBubble(this)
         }
 
-        modBtn = Button(this).apply {
-            text = "MOD"
-            textSize = 10f
-            setTextColor(0xFFFFD600.toInt())
-            alpha = 0.92f
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(0xFF161616.toInt())
-                setStroke((1 * density).toInt(), 0x55FFD600)
-            }
-            layoutParams = FrameLayout.LayoutParams(modSize, modSize).apply {
-                gravity = Gravity.TOP or Gravity.END
-                topMargin = 75
-                rightMargin = 88
-            }
-            setOnClickListener {
-                hubDrawer.visibility = View.GONE
-                captureActiveFrameUrls()
-                val summary = "Máy ${activeIndex + 1}/${slots.size}"
-                ModMenuDialog.show(
-                    context = this@MainActivity,
-                    summaryText = summary,
-                    onNewSlot = {
-                        if (slots.size >= maxSlots) {
-                            Toast.makeText(this@MainActivity, "Tối đa $maxSlots máy", Toast.LENGTH_SHORT).show()
-                        } else {
-                            createNewSlot(targetUrl)
-                        }
-                    },
-                    onReloadFull = {
-                        val wv = slots.getOrNull(activeIndex)
-                        val url = slotUrls.getOrNull(activeIndex) ?: targetUrl
-                        wv?.loadUrl(url)
-                        hideSystemBars()
-                    },
-                    onRemoveSlot = { removeCurrentSlot() },
-                    onToggleFloat = { toggleFloatServiceWithPermission() },
-                    onCopyStreamUrl = { copyActiveStreamUrl() }
-                )
-            }
-        }
-
         root.addView(stageContainer)
         root.addView(hubDrawer)
-        root.addView(modBtn)
         root.addView(bubbleBtn)
         setContentView(root)
 
         CookieManager.getInstance().setAcceptCookie(true)
         restoreSavedSlots()
+        syncFloatButtonLabel()
         hideSystemBars()
     }
 
@@ -225,6 +208,7 @@ class MainActivity : AppCompatActivity() {
         if (floatServiceRunning) {
             stopService(Intent(this, FloatBoxService::class.java))
             floatServiceRunning = false
+            syncFloatButtonLabel()
             Toast.makeText(this, "Đã tắt cửa sổ nổi", Toast.LENGTH_SHORT).show()
             return
         }
@@ -247,7 +231,17 @@ class MainActivity : AppCompatActivity() {
     private fun startFloatService() {
         startService(Intent(this, FloatBoxService::class.java))
         floatServiceRunning = true
+        syncFloatButtonLabel()
         Toast.makeText(this, "Đã bật cửa sổ nổi", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun syncFloatButtonLabel() {
+        val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+        floatBtn.text = when {
+            floatServiceRunning -> "Tắt nổi"
+            granted -> "Cửa sổ nổi"
+            else -> "Cấp quyền nổi"
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -256,6 +250,7 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == overlayRequestCode) {
             val shouldStart = pendingStartFloat
             pendingStartFloat = false
+            syncFloatButtonLabel()
             if (shouldStart && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Settings.canDrawOverlays(this)) {
                 startFloatService()
             }
@@ -263,6 +258,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun copyActiveStreamUrl() {
+        captureActiveFrameUrls()
         val url = slotUrls.getOrNull(activeIndex) ?: slots.getOrNull(activeIndex)?.url ?: targetUrl
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("stream_url", url))
@@ -347,8 +343,6 @@ class MainActivity : AppCompatActivity() {
                     v.translationY = startTy + dy
                     hubDrawer.translationX = v.translationX
                     hubDrawer.translationY = v.translationY
-                    modBtn.translationX = v.translationX
-                    modBtn.translationY = v.translationY
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -488,6 +482,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        syncFloatButtonLabel()
         hideSystemBars()
         slots.getOrNull(activeIndex)?.onResume()
     }
