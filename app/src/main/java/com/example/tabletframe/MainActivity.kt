@@ -1,9 +1,16 @@
 package com.example.tabletframe
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -19,14 +26,22 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
     private val targetUrl = "https://www.uptoplay.net/playonline/"
+    private val prefsName = "tablet_hub_prefs"
+    private val maxSlots = 5
+    private val overlayRequestCode = 7001
+
     private val slots = mutableListOf<WebView>()
+    private val slotUrls = mutableListOf<String>()
     private var activeIndex = -1
+    private var pendingStartFloat = false
+    private var floatServiceRunning = false
 
     private lateinit var root: FrameLayout
     private lateinit var stageContainer: FrameLayout
@@ -34,6 +49,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabBar: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var bubbleBtn: Button
+    private lateinit var modBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,7 +66,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        // Menu xổ ra khi bấm nút tròn (mặc định ẩn để không che game)
         hubDrawer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -85,7 +100,11 @@ class MainActivity : AppCompatActivity() {
             text = "+ Máy"
             textSize = 12f
             setOnClickListener {
-                createNewSlot()
+                if (slots.size >= maxSlots) {
+                    Toast.makeText(this@MainActivity, "Tối đa $maxSlots máy", Toast.LENGTH_SHORT).show()
+                } else {
+                    createNewSlot(targetUrl)
+                }
                 hubDrawer.visibility = View.GONE
             }
         }
@@ -128,18 +147,20 @@ class MainActivity : AppCompatActivity() {
         hubDrawer.addView(topBar)
         hubDrawer.addView(scrollTabs)
 
-        // 1 nút tròn nổi: bấm mở/đóng menu, kéo để dời chỗ
-        val sizePx = (52 * resources.displayMetrics.density).toInt()
+        val density = resources.displayMetrics.density
+        val bubbleSize = (52 * density).toInt()
+        val modSize = (46 * density).toInt()
+
         bubbleBtn = Button(this).apply {
             text = "HUB"
             textSize = 10f
             setTextColor(Color.WHITE)
-            alpha = 0.85f
+            alpha = 0.88f
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#CC1E293B"))
             }
-            layoutParams = FrameLayout.LayoutParams(sizePx, sizePx).apply {
+            layoutParams = FrameLayout.LayoutParams(bubbleSize, bubbleSize).apply {
                 gravity = Gravity.TOP or Gravity.END
                 topMargin = 72
                 rightMargin = 24
@@ -147,14 +168,157 @@ class MainActivity : AppCompatActivity() {
             attachDraggableBubble(this)
         }
 
+        modBtn = Button(this).apply {
+            text = "MOD"
+            textSize = 10f
+            setTextColor(0xFFFFD600.toInt())
+            alpha = 0.92f
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xFF161616.toInt())
+                setStroke((1 * density).toInt(), 0x55FFD600)
+            }
+            layoutParams = FrameLayout.LayoutParams(modSize, modSize).apply {
+                gravity = Gravity.TOP or Gravity.END
+                topMargin = 75
+                rightMargin = 88
+            }
+            setOnClickListener {
+                hubDrawer.visibility = View.GONE
+                captureActiveFrameUrls()
+                val summary = "Máy ${activeIndex + 1}/${slots.size}"
+                ModMenuDialog.show(
+                    context = this@MainActivity,
+                    summaryText = summary,
+                    onNewSlot = {
+                        if (slots.size >= maxSlots) {
+                            Toast.makeText(this@MainActivity, "Tối đa $maxSlots máy", Toast.LENGTH_SHORT).show()
+                        } else {
+                            createNewSlot(targetUrl)
+                        }
+                    },
+                    onReloadFull = {
+                        val wv = slots.getOrNull(activeIndex)
+                        val url = slotUrls.getOrNull(activeIndex) ?: targetUrl
+                        wv?.loadUrl(url)
+                        hideSystemBars()
+                    },
+                    onRemoveSlot = { removeCurrentSlot() },
+                    onToggleFloat = { toggleFloatServiceWithPermission() },
+                    onCopyStreamUrl = { copyActiveStreamUrl() }
+                )
+            }
+        }
+
         root.addView(stageContainer)
         root.addView(hubDrawer)
+        root.addView(modBtn)
         root.addView(bubbleBtn)
         setContentView(root)
 
         CookieManager.getInstance().setAcceptCookie(true)
-        createNewSlot()
+        restoreSavedSlots()
         hideSystemBars()
+    }
+
+    private fun toggleFloatServiceWithPermission() {
+        if (floatServiceRunning) {
+            stopService(Intent(this, FloatBoxService::class.java))
+            floatServiceRunning = false
+            Toast.makeText(this, "Đã tắt cửa sổ nổi", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            pendingStartFloat = true
+            Toast.makeText(this, "Hãy bật Quyền hiển thị trên ứng dụng khác", Toast.LENGTH_LONG).show()
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, overlayRequestCode)
+            return
+        }
+
+        startFloatService()
+    }
+
+    private fun startFloatService() {
+        startService(Intent(this, FloatBoxService::class.java))
+        floatServiceRunning = true
+        Toast.makeText(this, "Đã bật cửa sổ nổi", Toast.LENGTH_SHORT).show()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == overlayRequestCode) {
+            val shouldStart = pendingStartFloat
+            pendingStartFloat = false
+            if (shouldStart && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Settings.canDrawOverlays(this)) {
+                startFloatService()
+            }
+        }
+    }
+
+    private fun copyActiveStreamUrl() {
+        val url = slotUrls.getOrNull(activeIndex) ?: slots.getOrNull(activeIndex)?.url ?: targetUrl
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("stream_url", url))
+        Toast.makeText(this, "Đã chép URL phiên", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun restoreSavedSlots() {
+        val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val count = prefs.getInt("slot_count", 0).coerceIn(0, maxSlots)
+        val savedActive = prefs.getInt("active_index", 0)
+
+        if (count <= 0) {
+            createNewSlot(targetUrl)
+            return
+        }
+
+        for (i in 0 until count) {
+            val url = prefs.getString("slot_url_$i", targetUrl) ?: targetUrl
+            createNewSlot(url, selectImmediately = false)
+        }
+        switchToSlot(savedActive.coerceIn(0, slots.lastIndex))
+    }
+
+    private fun saveSlotsState() {
+        val prefs = getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit()
+        prefs.putInt("slot_count", slots.size)
+        prefs.putInt("active_index", activeIndex.coerceAtLeast(0))
+        slots.forEachIndexed { i, wv ->
+            val current = slotUrls.getOrNull(i)?.takeIf { it.contains("stream.uptoplay.net") }
+                ?: wv.url
+                ?: targetUrl
+            slotUrls[i] = current
+            prefs.putString("slot_url_$i", current)
+        }
+        prefs.apply()
+    }
+
+    private fun captureActiveFrameUrls() {
+        val js = """
+            (() => {
+              const frames = [...document.querySelectorAll('iframe')];
+              const f = frames.find(x => (x.src || '').includes('stream.uptoplay.net'))
+                || document.querySelector('div#loginx > iframe.responsive-iframe');
+              return f ? (f.src || '') : '';
+            })();
+        """.trimIndent()
+
+        slots.forEachIndexed { i, wv ->
+            wv.evaluateJavascript(js) { raw ->
+                val src = raw?.trim('"')?.takeIf { it.contains("stream.uptoplay.net") }
+                if (!src.isNullOrBlank() && i in slotUrls.indices) {
+                    slotUrls[i] = src
+                    saveSlotsState()
+                }
+            }
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -183,6 +347,8 @@ class MainActivity : AppCompatActivity() {
                     v.translationY = startTy + dy
                     hubDrawer.translationX = v.translationX
                     hubDrawer.translationY = v.translationY
+                    modBtn.translationX = v.translationX
+                    modBtn.translationY = v.translationY
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -198,7 +364,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createNewSlot() {
+    private fun createNewSlot(initialUrl: String, selectImmediately: Boolean = true) {
         val webView = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -226,6 +392,13 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    val idx = slots.indexOf(this@apply)
+                    if (idx >= 0 && !url.isNullOrBlank()) {
+                        if (!slotUrls[idx].contains("stream.uptoplay.net")) {
+                            slotUrls[idx] = url
+                        }
+                        saveSlotsState()
+                    }
                     val js = """
                         (() => {
                           const frames = [...document.querySelectorAll('iframe')];
@@ -248,14 +421,22 @@ class MainActivity : AppCompatActivity() {
                         })();
                     """.trimIndent()
                     view?.evaluateJavascript(js, null)
+                    captureActiveFrameUrls()
                 }
             }
         }
 
         slots.add(webView)
+        slotUrls.add(initialUrl)
         stageContainer.addView(webView)
-        switchToSlot(slots.lastIndex)
-        webView.loadUrl(targetUrl)
+        if (selectImmediately) {
+            switchToSlot(slots.lastIndex)
+        } else {
+            webView.visibility = View.GONE
+            rebuildTabs()
+        }
+        saveSlotsState()
+        webView.loadUrl(initialUrl)
     }
 
     private fun switchToSlot(index: Int) {
@@ -268,20 +449,23 @@ class MainActivity : AppCompatActivity() {
             if (isSelected) wv.onResume() else wv.onPause()
         }
 
+        saveSlotsState()
         rebuildTabs()
     }
 
     private fun removeCurrentSlot() {
         if (activeIndex !in slots.indices) return
         val removed = slots.removeAt(activeIndex)
+        slotUrls.removeAt(activeIndex)
         stageContainer.removeView(removed)
         removed.destroy()
 
         if (slots.isEmpty()) {
             activeIndex = -1
-            createNewSlot()
+            createNewSlot(targetUrl)
         } else {
             switchToSlot(activeIndex.coerceAtMost(slots.lastIndex))
+            saveSlotsState()
         }
     }
 
@@ -309,14 +493,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        captureActiveFrameUrls()
+        saveSlotsState()
         CookieManager.getInstance().flush()
         slots.forEach { it.onPause() }
         super.onPause()
     }
 
     override fun onDestroy() {
+        captureActiveFrameUrls()
+        saveSlotsState()
         slots.forEach { it.destroy() }
         slots.clear()
+        slotUrls.clear()
         super.onDestroy()
     }
 
